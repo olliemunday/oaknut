@@ -21,14 +21,41 @@
 #    include <sys/mman.h>
 #endif
 
+#if defined(OAKNUT_DUAL_MAP)
+// Host provides a dual-mapped (RX + RW alias) region: needed on iOS with TXM (no MAP_JIT).
+// near_hint: executable address the new region should be placed close to (nullptr = anywhere).
+extern "C" bool oaknut_dual_map_alloc(std::size_t size, const void* near_hint, void** rx, void** rw);
+extern "C" void oaknut_dual_map_free(void* rx, void* rw, std::size_t size);
+// MAP_JIT mode (TXM/SPTM hosts before iOS 26: one MAP_JIT region, rw == rx): per-thread write toggle.
+// begin/end nest (depth per thread); restore(d) puts the depth back to d (scope exit, also after an exception).
+// All are no-ops in dual-map mode.
+extern "C" void oaknut_jit_write_begin(void);
+extern "C" void oaknut_jit_write_end(void);
+extern "C" int oaknut_jit_write_depth(void);
+extern "C" void oaknut_jit_write_restore(int depth);
+#endif
+
 namespace oaknut {
 
 class CodeBlock {
 public:
     explicit CodeBlock(std::size_t size)
+        : CodeBlock(size, nullptr)
+    {
+    }
+
+    CodeBlock(std::size_t size, const void* near_hint)
         : m_size(size)
     {
-#if defined(_WIN32)
+        (void)near_hint;
+#if defined(OAKNUT_DUAL_MAP)
+        void* rx = nullptr;
+        void* rw = nullptr;
+        if (!oaknut_dual_map_alloc(size, near_hint, &rx, &rw))
+            throw std::bad_alloc{};
+        m_memory = (std::uint32_t*)rx;
+        m_rw = (std::uint32_t*)rw;
+#elif defined(_WIN32)
         m_memory = (std::uint32_t*)VirtualAlloc(nullptr, size, MEM_COMMIT, PAGE_EXECUTE_READWRITE);
 #elif defined(__APPLE__)
 #    if TARGET_OS_IPHONE
@@ -55,6 +82,8 @@ public:
 
 #if defined(_WIN32)
         VirtualFree((void*)m_memory, 0, MEM_RELEASE);
+#elif defined(OAKNUT_DUAL_MAP)
+        oaknut_dual_map_free(m_memory, m_rw, m_size);
 #else
         munmap(m_memory, m_size);
 #endif
@@ -65,14 +94,24 @@ public:
     CodeBlock(CodeBlock&&) = delete;
     CodeBlock& operator=(CodeBlock&&) = delete;
 
+    // Executable view.
     std::uint32_t* ptr() const
     {
         return m_memory;
     }
 
+    // Writable view (same as ptr() unless dual-mapped).
+    std::uint32_t* wptr() const
+    {
+        return m_rw ? m_rw : m_memory;
+    }
+
     void protect()
     {
-#if defined(__APPLE__) && !TARGET_OS_IPHONE
+#if defined(OAKNUT_DUAL_MAP)
+        // Dual map: the RW alias is always writable. MAP_JIT mode: this thread back to RX (nests with unprotect).
+        oaknut_jit_write_end();
+#elif defined(__APPLE__) && !TARGET_OS_IPHONE
         pthread_jit_write_protect_np(1);
 #elif defined(__APPLE__) || defined(__NetBSD__) || defined(__OpenBSD__)
         mprotect(m_memory, m_size, PROT_READ | PROT_EXEC);
@@ -81,7 +120,9 @@ public:
 
     void unprotect()
     {
-#if defined(__APPLE__) && !TARGET_OS_IPHONE
+#if defined(OAKNUT_DUAL_MAP)
+        oaknut_jit_write_begin();
+#elif defined(__APPLE__) && !TARGET_OS_IPHONE
         pthread_jit_write_protect_np(0);
 #elif defined(__APPLE__) || defined(__NetBSD__) || defined(__OpenBSD__)
         mprotect(m_memory, m_size, PROT_READ | PROT_WRITE);
@@ -137,7 +178,29 @@ public:
 
 protected:
     std::uint32_t* m_memory;
+    std::uint32_t* m_rw = nullptr;
     std::size_t m_size = 0;
 };
+
+#if defined(OAKNUT_DUAL_MAP)
+// Code may be written while this lives (MAP_JIT mode: this thread's JIT pages are RW, not executable).
+// On exit the thread's write depth goes back to what it was, so unbalanced protect()/unprotect() inside are healed.
+class JitWriteScope {
+public:
+    JitWriteScope()
+        : m_depth(oaknut_jit_write_depth())
+    {
+        oaknut_jit_write_begin();
+    }
+    ~JitWriteScope() { oaknut_jit_write_restore(m_depth); }
+    JitWriteScope(const JitWriteScope&) = delete;
+    JitWriteScope& operator=(const JitWriteScope&) = delete;
+
+private:
+    int m_depth;
+};
+#else
+class JitWriteScope {};
+#endif
 
 }  // namespace oaknut
